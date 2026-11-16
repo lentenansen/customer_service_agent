@@ -78,18 +78,45 @@ def _agent_context(state: AgentState) -> AgentContext:
 
 
 async def _run_agent_node(agent, state: AgentState, node_name: str) -> dict:
-    """公共封装：跑 Agent、记日志、产出 answer 和追加的最终消息。"""
+    """公共封装：流式跑 Agent、记日志、产出 answer 和追加的最终消息。
+
+    为什么这里用 astream 而不是 ainvoke：
+    只有用 astream 跑子 Agent，LangGraph 才会把子 Agent 内部（model 节点）
+    的逐 token 流记录下来；配合外层 agent_graph.astream(subgraphs=True)，
+    这些 token 才能穿透到接口层、真正逐字流给前端。
+    这里同时把 token 累加成最终 AIMessage，保证状态里仍是完整消息。
+    """
     start = time.perf_counter()
     logger.info(">>> 进入节点: %s", node_name)
     run_config = {
         "recursion_limit": 15,
     }
-    result = await agent.ainvoke(
+    # 逐 token 收集：用 stream_mode=["messages","values"] 拿 token 流 + 最终 state
+    collected: list = []           # 累积所有 chunk 内容
+    final_state = None
+    async for mode, chunk in agent.astream(
         {"messages": state["messages"]},
         config=run_config,
         context=_agent_context(state),
-    )
-    final_message = result["messages"][-1]
+        stream_mode=["messages", "values"],
+    ):
+        if mode == "values":
+            final_state = chunk
+            continue
+        message, _meta = chunk
+        collected.append(message)
+
+    # 从最终 state 取最后一条消息（完整 AIMessage，含 tool_calls 等元信息）
+    final_message = final_state["messages"][-1] if final_state else None
+    if final_message is None:
+        # 兜底：若没拿到最终 state，用累积的 chunk 拼一个 AIMessage
+        from langchain_core.messages import AIMessage
+        text = "".join(
+            getattr(m, "content", "") for m in collected
+            if isinstance(getattr(m, "content", ""), str)
+        )
+        final_message = AIMessage(content=text)
+
     elapsed = time.perf_counter() - start
     logger.info(">>> 退出节点: %s (%.2fs)", node_name, elapsed)
     return {
@@ -150,11 +177,17 @@ async def after_sale_agent_node(state: AgentState) -> dict:
     start = time.perf_counter()
     logger.info(">>> 进入节点: 售后专家")
 
-    result = await AFTER_SALE_AGENT.ainvoke(
+    # 流式跑：token 穿透到外层，同时累加得到最终 state
+    final_state = None
+    async for mode, chunk in AFTER_SALE_AGENT.astream(
         {"messages": state["messages"]},
         config={"recursion_limit": 15},
         context=_agent_context(state),
-    )
+        stream_mode=["messages", "values"],
+    ):
+        if mode == "values":
+            final_state = chunk
+    result = final_state if final_state is not None else {"messages": state["messages"]}
     elapsed = time.perf_counter() - start
 
     marker = _extract_handoff_marker(result["messages"])
@@ -200,15 +233,24 @@ async def knowledge_agent_node(state: AgentState) -> dict:
 
 
 async def _run_plain_node(state: AgentState, system_prompt: str, node_name: str) -> dict:
-    """闲聊/兜底：无工具，直接让模型回复。"""
+    """闲聊/兜底：无工具，直接让模型回复（流式逐 token）。"""
     start = time.perf_counter()
     logger.info(">>> 进入节点: %s", node_name)
     messages = [SystemMessage(content=system_prompt)] + state["messages"]
-    response = await get_chat_model().ainvoke(messages)
+
+    # 流式逐 token 调用模型，边流边累加，最终拼成完整回复
+    parts: list[str] = []
+    async for chunk in get_chat_model().astream(messages):
+        content = getattr(chunk, "content", "")
+        if isinstance(content, str):
+            parts.append(content)
+
+    reply = "".join(parts)
+    response = AIMessage(content=reply)
     elapsed = time.perf_counter() - start
     logger.info(">>> 退出节点: %s (%.2fs)", node_name, elapsed)
     return {
-        "answer": response.content,
+        "answer": reply,
         "messages": [response],
         "trace": [f"{node_name} {elapsed:.2f}s"],
     }

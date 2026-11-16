@@ -2,6 +2,7 @@
 import logging
 import re
 import time
+import warnings
 from typing import Literal, Optional
 
 from langchain_core.messages import SystemMessage
@@ -13,6 +14,18 @@ from app.llm import get_chat_model
 from app.state import AgentState
 
 logger = logging.getLogger("customer-service")
+
+# 抑制 langchain 结构化输出的已知 Pydantic 序列化警告：
+# with_structured_output 底层的 parser 把 IntentResult 塞进标注为 None 的
+# `parsed` 字段，触发 PydanticSerializationUnexpectedValue 刷屏。
+# 该警告不影响 intent 判断结果（intent/order_no 都正确解析）。
+# 注意：warning 的 message 以 "Pydantic serializer warnings:" 开头（后面才跟
+# 具体报错和换行），所以这里用这个固定前缀做匹配（filterwarnings 是前缀匹配）。
+warnings.filterwarnings(
+    "ignore",
+    message=r"Pydantic serializer warnings:",
+    category=UserWarning,
+)
 
 
 class IntentResult(BaseModel):

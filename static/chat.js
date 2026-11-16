@@ -123,6 +123,31 @@ async function logout() {
   showAuth("已退出登录");
 }
 
+// 解析 SSE 流：把整块 buffer 按行拆开，逐条返回 data 字段的 JSON 对象
+async function* parseSSE(reader, decoder) {
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    // stream: true 让多字节中文被切成两半时不乱码
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf("\n\n")) !== -1) {
+      const raw = buffer.slice(0, idx); // 一条完整事件
+      buffer = buffer.slice(idx + 2);
+      const line = raw
+        .split("\n")
+        .find((l) => l.startsWith("data: "));
+      if (!line) continue;
+      try {
+        yield JSON.parse(line.slice(6)); // 去掉 "data: " 前缀
+      } catch (e) {
+        /* 忽略不完整/非 JSON 行 */
+      }
+    }
+  }
+}
+
 async function send() {
   const text = input.value.trim();
   if (!text) return;
@@ -135,31 +160,75 @@ async function send() {
   input.value = "";
   sendBtn.disabled = true;
 
+  // 流式回复：先挂一个空的助手气泡，后面逐字往里填
+  const replyDiv = document.createElement("div");
+  replyDiv.className = "msg assistant";
+  box.appendChild(replyDiv);
+
+  // 当前正在显示的工具提示气泡（如"正在查询订单…"），回答开始流出时就移除
+  let toolTip = null;
+
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: text, session_id: sessionId, token: token }),
     });
-    const data = await res.json();
+
     if (res.status === 401) {
       clearLogin();
       showAuth("登录已过期，请重新登录");
       return;
     }
-    if (!res.ok) throw new Error(data.detail || "请求失败");
-    appendBubble("assistant", data.reply);
-    if (data.needs_human && data.handoff) {
-      appendBubble(
-        "system",
-        "🔔 已为您转接人工客服，工单号：" +
-        data.handoff.ticket_id +
-        "\n转接原因：" + data.handoff.reason +
-        "\n人工客服正在查看对话记录，请稍候。"
-      );
+    if (!res.ok) {
+      // 非 200 时后端会返回 JSON 错误体，按老方式读一次
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "请求失败");
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+
+    for await (const evt of parseSSE(reader, decoder)) {
+      if (evt.type === "token") {
+        // 回答开始流出：工具提示已完成使命，立即移除（像 ChatGPT 查询完就消失）
+        if (toolTip) {
+          toolTip.remove();
+          toolTip = null;
+        }
+        // 逐字增量渲染（textContent 追加，天然防 XSS）
+        replyDiv.textContent += evt.content;
+        box.scrollTop = box.scrollHeight;
+      } else if (evt.type === "tool") {
+        // 工具提示：先清掉上一个提示，再挂新的临时气泡"正在查询订单…"
+        if (toolTip) {
+          toolTip.remove();
+        }
+        toolTip = document.createElement("div");
+        toolTip.className = "msg system";
+        toolTip.textContent = evt.content;
+        box.appendChild(toolTip);
+        box.scrollTop = box.scrollHeight;
+      } else if (evt.type === "error") {
+        replyDiv.textContent = evt.content || "服务暂不可用";
+      } else if (evt.type === "done") {
+        // 收尾元数据：转人工时才追加提示
+        if (evt.needs_human && evt.handoff) {
+          appendBubble(
+            "system",
+            "🔔 已为您转接人工客服，工单号：" +
+            evt.handoff.ticket_id +
+            "\n转接原因：" + evt.handoff.reason +
+            "\n人工客服正在查看对话记录，请稍候。"
+          );
+        }
+      }
     }
   } catch (err) {
-    appendBubble("assistant", "出错了：" + err.message);
+    // 出错了：如果回复气泡还是空的，补一句错误提示
+    if (!replyDiv.textContent) {
+      replyDiv.textContent = "出错了：" + err.message;
+    }
   } finally {
     sendBtn.disabled = false;
     input.focus();

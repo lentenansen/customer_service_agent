@@ -22,7 +22,8 @@
 | 02 | 2026-11-10 | 支线-1 | `app/test_shop.py`(新)、`static/shop.html`(新)、`static/shop.js`(新)、`app/store.py`、`app/main.py`、`static/index.html`、`static/chat.js` | 新增「测试购买」入口 + 商品页 + 订单/物流模拟接口（方案 A：Redis uuid 绑定 MySQL users.id） | 已完成 | | 已读 |
 | 03 | 2026-11-10 | 支线-1 | `static/index.html`、`static/chat.js`、`static/shop.html`、`static/shop.js` | 修复「测试购买」按钮点击无反应：内联 onclick、静态资源版本号、token 实时读取、hidden 样式 | 已完成 |  | 已读 |
 | 04 | 2026-11-11 | 主线 | `app/agents/experts.py`、`app/agents/handoff.py`、`app/graph.py` | 售后「超阈值订单」代码兜底的脆弱点（学习笔记/改进提案） | 未完成 | 已读 |  |
-| 05 | 2026-11-11 | 主线 | `app/state.py`、`app/main.py`、`app/tools.py`、`app/agents/experts.py` | 订单操作增加「归属校验」：用户只能操作自己的订单 | 已完成 | 已读 |  |
+| 05 | 2026-11-11 | 主线 | `app/state.py`、`app/main.py`、`app/tools.py`、`app/agents/experts.py` | 订单操作增加「归属校验」：用户只能操作自己的订单 | 已完成 | 已读 | 已读 |
+| 06 | 2026-11-13 | 主线 | `app/main.py`、`app/agents/experts.py`、`app/agents/router.py`、`static/chat.js` | 聊天回答改「流式输出」复杂版：含工具调用过程展示、逐字流式、日志补全 | 已完成 | 已读 |  |
 
 ---
 

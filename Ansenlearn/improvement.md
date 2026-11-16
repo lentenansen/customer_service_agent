@@ -238,3 +238,122 @@ def query_order_by_no(order_no):
 - **校验拒绝文案**：最终采用「未找到订单…请核实」统一话术（不与「订单不存在」区分），已闭合防探测诉求。
 
 ---
+
+### 06：聊天回答改「流式输出」（复杂版，主线，2026-11-13）
+
+> 状态：✅ 已实施完成（2026-11-15），方案分析见下，落地记录见文末「06（落地）」小节。
+
+#### 1. 需求与目标
+
+当前 `/api/chat` 是「一次性输出」——`agent_graph.ainvoke()` 等完整张图跑完、模型生成完**整段**回答，才一次性 `return ChatResponse(reply=...)`，前端 `chat.js` 一次性 `appendBubble`。用户要等好几秒才看到结果。
+
+目标改成**复杂版流式输出**：最终回答逐字流式吐出，且**工具调用的中间过程**（「正在查订单…」「正在查物流…」）也实时展示，类似 ChatGPT 的「思考中/正在执行」提示。
+
+#### 2. 技术前提验证（已实测，结论：方案可行）
+
+用 `langgraph 1.2.18` + `langchain 1.4.7` 的 `agent_graph.astream(stream_mode="messages")` 实测提问「你好」：
+
+- **成功流式**：专家节点内部 `create_agent` 生成的文字能逐片段流出（共 21 个 chunk），「子 Agent 套在节点里、token 流不出来」的担忧**不存在**。
+- **发现新坑**：流的开头先吐出**路由节点的结构化 JSON**（`{"intent":"chat","order_no":""}` 的生成过程），然后才是真正回答。若不处理，用户会先看到一段 JSON 乱码。
+- **附带**：查订单场景报 `ConnectionRefusedError` 是**当时 MySQL 未启动**，非方案问题。
+
+#### 3. 三层改动（预估）
+
+| 层 | 文件 | 改动 |
+|----|------|------|
+| 后端图执行 | `app/main.py` | `ainvoke` → `astream(stream_mode="messages")` |
+| API 协议 | `app/main.py` | `ChatResponse` 一次性返回 → `StreamingResponse`/SSE |
+| 前端渲染 | `static/chat.js` | `res.json()` → `reader` 读流；气泡增量填充 |
+
+#### 4. 三个决策点（已定稿）
+
+1. **流式范围**：✅ 复杂版（含工具调用过程展示）。
+2. **非文本字段**：✅ 采用**做法 A**——文字先流、流完再补一条「尾巴」event 带 `session_id`/`needs_human`/`handoff`（因 `handoff` 只有售后节点跑完才知道）。
+3. **技术前提**：✅ 已验证可行，但「过滤路由 JSON、区分工具调用」需补一个 metadata 验证。
+
+#### 5. 关键待办（动手前）
+
+- [ ] 补验证：`astream` chunk 的 `metadata` 是否带节点标识（如 `langgraph_node`），据此过滤路由 JSON、映射工具名→中文提示。
+
+---
+
+### 06（落地）：流式输出已实施（主线，2026-11-15）
+
+> 本小节是 06 号条目「方案→落地」的实施记录，说明实际改了什么、最终结构与最初的设想有何不同、踩了哪些坑。
+
+#### 1. 最终方案与最初设想的关键差异
+
+最初设想是「只改 `main.py` 外层 `ainvoke → astream(stream_mode="messages")`」。**实际落地发现这只改了一半**：节点内部仍是 `ainvoke`（一次性等完整回答），所以外层 `astream` 拿到的不是逐 token，而是节点跑完后吐出的「一整块完整回答」，前端没有任何打字机效果、也没有工具提示。
+
+要让 token 真正逐字穿透，必须**三层都改**：
+
+| 层 | 文件 | 关键改动 |
+|----|------|---------|
+| 节点内部 | `app/agents/experts.py` | 三处 `ainvoke` → `astream`，让子 Agent 的 token 逐字流出 |
+| 外层图 | `app/main.py` | `astream(stream_mode=["messages","values"], subgraphs=True)`，`subgraphs=True` 让子 Agent 内部（model/tools 节点）的 token 穿透到外层 |
+| 前端 | `static/chat.js` | `res.json()` → `reader.read()` + `parseSSE` 逐事件渲染 |
+
+#### 2. 关键机制沉淀
+
+**2.1 `subgraphs=True` 的 namespace 结构（踩坑后实测确认）**
+
+`astream(..., subgraphs=True)` 且 `stream_mode` 为**列表**时，事件变成**三元组** `(namespace, mode, data)`，不再是二元组：
+
+- `namespace`：空元组 `()` 表示父图节点；`("order_agent:xxx",)` 表示子 Agent 内部
+- `data`：`(message, metadata)`，`metadata["langgraph_node"]` 标识节点名
+- 节点名：父图 `route`/`chat_node`/`order_agent`…；子 Agent 内部 `model`（LLM）/`tools`（工具执行）
+
+据此过滤：
+- `node == "route"` → 路由结构化 JSON，**丢弃**（用户不该看到 `{"intent":"chat",...}` 乱码）
+- `ToolMessage` → 工具返回，**丢弃**（否则「未找到订单…」会混进回答）
+- 完整 `AIMessage` → 父图节点收尾消息，**丢弃**（避免与 token 重复）
+
+**2.2 关键陷阱：`AIMessageChunk` 是 `AIMessage` 的子类**
+
+```python
+issubclass(AIMessageChunk, AIMessage)  # → True
+```
+
+判断「是否是完整消息」**不能用 `isinstance(message, AIMessage)`**，否则会把逐字片段 `AIMessageChunk` 也误杀掉（第一次踩坑导致 token 全空）。必须用 `type(message) is AIMessage` 精确匹配。
+
+**2.3 转人工兜底**
+
+`handoff_node` 返回的是完整 `AIMessage`（非逐 token），转人工场景下前面没有 token 流出。收尾处判断 `if not reply_parts and reply` 时补发一次 `token`，保证前端至少显示最终话术。
+
+#### 3. 日志补全
+
+流式输出过程补全了以下日志点，便于追踪与排障：
+
+| 日志点 | 级别 | 内容 |
+|--------|------|------|
+| 开始流式输出 | INFO | `session`、历史条数、连续失败次数 |
+| 工具调用提示 | INFO | `工具调用: {工具名} → 提示「{中文提示}」` |
+| 工具返回 | DEBUG | 工具名 + 返回内容前 80 字符（不刷屏） |
+| 流式统计 | INFO | 文字片段数、工具提示数、回复字数 |
+| 兜底补发 | INFO | 非流式节点一次性吐出完整话术 |
+
+#### 4. 踩过的坑（归因）
+
+1. **只改外层不改节点**：节点内部 `ainvoke` 导致无逐字流（上文已述）。
+2. **`isinstance(message, AIMessage)` 误杀 `AIMessageChunk`**：因子类关系，改用 `type() is` 精确判断。
+3. **`ToolMessage` 未过滤**：工具返回内容混进回答（「未找到订单…重试」串进最终答案），补 `isinstance(message, ToolMessage)` 过滤。
+4. **`subgraphs=True` 改变事件结构**：二元组变三元组，原 `for mode, chunk in ...` 解包会崩，需改 `for namespace, mode, data`。
+5. **`import chunk` 误引入**（`main.py` 顶部历史遗留），非本项目代码，但应留意清理。
+
+#### 5. 验证结果（真实环境实测）
+
+| 场景 | 工具提示 | 逐 token 拼接 == 最终 answer |
+|------|---------|------------------------------|
+| 闲聊 | 无（正确） | ✅ 完全一致 |
+| 订单查询 | `query_order_by_no` ✅ | ✅ 完全一致 |
+
+`py_compile` 三文件（`main.py`/`experts.py`/`router.py`）全部通过。
+
+#### 6. 附带修复：Pydantic 序列化警告
+
+`router.py` 的 `with_structured_output(IntentResult)` 在流式下反复报 `PydanticSerializationUnexpectedValue(parsed)` 警告（langchain 内部行为，不影响 intent 判断）。在 `router.py` 顶部用 `warnings.filterwarnings` 精准静音，避免刷屏污染业务日志。
+
+---
+
+
+

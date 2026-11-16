@@ -12,9 +12,9 @@
 import logging
 import sys
 import time
-
+import json
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse,StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, Field
@@ -29,6 +29,20 @@ from app.memory import (
     increment_attempts,
     reset_attempts,
 )
+
+
+# 工具名 → 中文提示：流式时展示"正在执行某工具"
+TOOL_HINT = {
+    "query_order_by_no": "正在查询订单",
+    "query_logistics_by_no": "正在查询物流",
+    "query_after_sale_by_no": "正在查询售后进度",
+    "search_service_knowledge": "正在检索知识库",
+    "request_human_handoff": "正在为您转接人工客服",
+}
+
+def _sse(data: dict) -> str:
+    """把一条事件打包成 SSE 格式（data: json + 空行）。"""
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 # Windows 控制台默认编码可能是 GBK，先切成 UTF-8，保证日志中文可读
 for _stream in (sys.stdout, sys.stderr):
@@ -274,7 +288,7 @@ def _read_token_usage(message: AIMessage) -> tuple:
     return token_usage.get("prompt_tokens"), token_usage.get("completion_tokens")
 
 
-@app.post("/api/chat", response_model=ChatResponse)
+@app.post("/api/chat")
 async def chat(req: ChatRequest, request: Request):
     user_message = req.message.strip()
     if not user_message:
@@ -307,75 +321,158 @@ async def chat(req: ChatRequest, request: Request):
     logger.info("=== 收到消息 session=%s%s ===", session_id,f"   user_id: {user_id}" if user_id else "")
     logger.info("用户发送: %s | 当前连续失败次数: %s", user_message, attempts)
 
-    # 2) 跑 LangGraph 图：route -> 专家节点 -> END
-    start = time.perf_counter()
-    try:
-        output = await agent_graph.ainvoke(
-            {
-                "messages": initial_messages,
-                "trace": [],
-                "session_id": session_id,
-                "attempts": attempts,
-                "user_id": user_id,
-            }
-        )
-    except Exception as exc:
-        logger.exception("LangGraph 运行失败")
-        raise HTTPException(status_code=502, detail=f"服务暂时不可用：{exc}")
-    elapsed = time.perf_counter() - start
 
-    final_message = output["messages"][-1]
-    reply = final_message.content
-    prompt_tokens, completion_tokens = _read_token_usage(final_message)
-    metrics.record_llm_call(prompt_tokens, completion_tokens)
+    # 流式输出
+    async def event_stream():
+        """ SSE 生成器 逐 token 流出回答，最后补一条 元数据"""
 
-    logger.info(">>> 图节点轨迹: %s", " -> ".join(output.get("trace", [])))
-    logger.info("总耗时: %.2fs | 输入tokens: %s | 输出tokens: %s",
-                elapsed, prompt_tokens, completion_tokens)
-    logger.info("助手: %s", reply)
+        start = time.perf_counter()
+        reply_parts = []        # 收集最终回答的文字，用于写回历史
+        final_state = None      # 图跑完后的最终状态，取 intent/trace/工单
+        hinted = set()          # 已经提示过的工具，避免重复提示
+        token_chunks = 0        # 流出的文字片段数（统计用）
+        tool_hint_count = 0     # 发出的工具提示数（统计用）
 
-    # 3) 写回会话历史（登录用户进 Redis，匿名进内存）
-    if user_id:
-        store.add_message(user_id, "user", user_message)
-        store.add_message(user_id, "assistant", reply)
-    else:
-        add_message(session_id, "user", user_message)
-        add_message(session_id, "assistant", reply)
+        logger.info(">>> 开始流式输出 session=%s | 历史%d条 | 连续失败=%s",
+                    session_id, len(initial_messages), attempts)
 
-    # 4) 更新连续失败计数
-    intent = output.get("intent", "")
-    is_clarify_turn = intent == "clarify" and not output.get("handoff_ticket_id")
-    if user_id:
-        if is_clarify_turn:
-            attempts = store.increment_attempts(user_id)
-            logger.info("连续失败次数更新为: %s", attempts)
+        try:
+            # subgraphs=True：让子 Agent 内部（model/tools 节点）的 token
+            # 也穿透到外层，这样"正在查询订单"提示和逐字回答才能拿到。
+            # 此时事件是 (namespace, mode, data) 三元组，data = (message, metadata)
+            async for namespace, mode, data in agent_graph.astream(
+                {
+                    "messages": initial_messages,
+                    "trace": [],
+                    "session_id": session_id,
+                    "attempts": attempts,
+                    "user_id": user_id,
+                },
+                stream_mode=["messages", "values"],
+                subgraphs=True,
+            ):
+                if mode == "values":
+                    # 记录最新 state 快照，循环结束后就是最终状态。
+                    # 注意：subgraphs 下 values 也可能带 namespace，这里只看顶层
+                    if namespace == ():
+                        final_state = data
+                    continue
+
+                # mode == "messages"：data = (message, metadata)
+                message, metadata = data
+                node = metadata.get("langgraph_node", "") if isinstance(metadata, dict) else ""
+
+                # ① 过滤路由节点的结构化 JSON（它不是给用户看的）
+                if node == "route":
+                    continue
+
+                # ② 工具调用开始信号 → 发"正在查询…"提示
+                tool_calls = getattr(message, "tool_calls", None)
+                if tool_calls:
+                    for tc in tool_calls:
+                        name = tc.get("name", "") if isinstance(tc, dict) else ""
+                        if name and name not in hinted:
+                            hinted.add(name)
+                            hint = TOOL_HINT.get(name, f"正在执行 {name}")
+                            tool_hint_count += 1
+                            logger.info(">>> 工具调用: %s → 提示「%s」", name, hint)
+                            yield _sse({"type": "tool", "content": hint})
+
+                # 工具返回（ToolMessage）：不流出给用户，记一条 debug 日志便于追踪
+                from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+                if isinstance(message, ToolMessage):
+                    logger.debug(">>> 工具返回: %s | %s",
+                                 getattr(message, "name", ""),
+                                 str(getattr(message, "content", ""))[:80])
+
+                # ③ 逐 token 流出文字。
+                #    只流 AIMessageChunk（逐字片段）；跳过 ToolMessage（工具返回）
+                #    和完整 AIMessage（父图节点收尾消息，避免和 token 重复）。
+                #    注意：必须用 type() 精确判断，因为 AIMessageChunk 是
+                #    AIMessage 的子类，isinstance 会把 chunk 也误判进去。
+                content = getattr(message, "content", "")
+                if isinstance(content, str) and content:
+                    if type(message) is AIMessage or isinstance(message, ToolMessage):
+                        continue
+                    reply_parts.append(content)
+                    token_chunks += 1
+                    yield _sse({"type": "token", "content": content})
+
+        except Exception as exc:
+            logger.exception("LangGraph 流运行失败")
+            yield _sse({"type": "error", "content": f"服务暂不可用：{exc}"})
+            return
+
+        # 图跑完 拿到最终状态
+        elapsed = time.perf_counter() - start
+
+        if final_state is None:
+            yield _sse({"type":"error","content":"服务暂不可用"})
+            return
+
+        final_message = final_state["messages"][-1]
+        reply = "".join(reply_parts) or getattr(final_message, "content", "")
+
+        # 兜底：转人工等"非流式节点"直接返回完整 AIMessage，前面没有 token 流出，
+        # 这里补发一次，保证前端至少能显示最终话术。
+        if not reply_parts and reply:
+            logger.info(">>> 非流式节点兜底补发：一次性吐出完整话术")
+            yield _sse({"type": "token", "content": reply})
+
+        prompt_tokens, completion_tokens = _read_token_usage(final_message)
+        metrics.record_llm_call(prompt_tokens, completion_tokens)
+
+        logger.info(">>> 图节点轨迹: %s", " -> ".join(final_state.get("trace", [])))
+        logger.info(">>> 流式统计: 文字片段%s个 | 工具提示%s个 | 回复字数%s",
+                    token_chunks, tool_hint_count, len(reply))
+        logger.info("总耗时: %.2fs | 输入tokens: %s | 输出tokens: %s",
+                    elapsed, prompt_tokens, completion_tokens)
+        logger.info("助手: %s", reply)
+
+        # 3) 写回会话历史（登录用户进 Redis，匿名进内存）
+        if user_id:
+            store.add_message(user_id, "user", user_message)
+            store.add_message(user_id, "assistant", reply)
         else:
-            store.reset_attempts(user_id)
-    else:
-        if is_clarify_turn:
-            attempts = increment_attempts(session_id)
-            logger.info("连续失败次数更新为: %s", attempts)
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", reply)
+
+        # 4) 更新连续失败计数
+        intent = final_state.get("intent", "")
+        is_clarify_turn = intent == "clarify" and not final_state.get("handoff_ticket_id")
+        if user_id:
+            if is_clarify_turn:
+                new_attempts = store.increment_attempts(user_id)
+                logger.info("连续失败次数更新为: %s", new_attempts)
+            else:
+                store.reset_attempts(user_id)
         else:
-            reset_attempts(session_id)
+            if is_clarify_turn:
+                new_attempts = increment_attempts(session_id)
+                logger.info("连续失败次数更新为: %s", new_attempts)
+            else:
+                reset_attempts(session_id)
 
-    # 5) 工单摘要回传前端
-    needs_human = False
-    handoff_info = None
-    ticket_id = output.get("handoff_ticket_id")
-    if ticket_id:
-        ticket = store.get_handoff_ticket(ticket_id)
-        if ticket:
-            needs_human = True
-            handoff_info = {
-                "ticket_id": ticket["ticket_id"],
-                "trigger": ticket["trigger"],
-                "reason": ticket["reason"],
-            }
-            logger.info(">>> 本次已转人工: %s (%s)", ticket_id, ticket["trigger"])
+        # 5) 工单摘要回传前端
+        needs_human = False
+        handoff_info = None
+        ticket_id = final_state.get("handoff_ticket_id")
+        if ticket_id:
+            ticket = store.get_handoff_ticket(ticket_id)
+            if ticket:
+                needs_human = True
+                handoff_info = {
+                    "ticket_id": ticket["ticket_id"],
+                    "trigger": ticket["trigger"],
+                    "reason": ticket["reason"],
+                }
+                logger.info(">>> 本次已转人工: %s (%s)", ticket_id, ticket["trigger"])
 
-    return ChatResponse(
-        session_id=session_id,
-        reply=reply,
-        needs_human=needs_human,
-        handoff=handoff_info,
-    )
+        yield _sse({
+            "type": "done",
+            "session_id": session_id,
+            "needs_human": needs_human,
+            "handoff": handoff_info,
+        })
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
