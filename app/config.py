@@ -28,6 +28,12 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 
+# ---- 模型成本估算 ----
+# 千问 qwen-plus 公开单价（元 / 1K tokens），用于估算每次调用成本。
+# 输入 0.0008 元、输出 0.002 元；若换模型/调价，改 .env 即可，不用动代码。
+LLM_PRICE_INPUT_PER_1K = float(os.getenv("LLM_PRICE_INPUT_PER_1K", "0.0008"))
+LLM_PRICE_OUTPUT_PER_1K = float(os.getenv("LLM_PRICE_OUTPUT_PER_1K", "0.002"))
+
 # ---- 会话记忆 ----
 # 每个会话最多记住多少轮（1 轮 = 用户 1 句 + 助手 1 句）
 MEMORY_MAX_TURNS = int(os.getenv("MEMORY_MAX_TURNS", "10"))

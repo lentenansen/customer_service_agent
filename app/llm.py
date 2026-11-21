@@ -24,6 +24,7 @@ def _build_chat_model() -> ChatOpenAI:
         temperature=config.LLM_TEMPERATURE,
         timeout=config.LLM_TIMEOUT_SECONDS,
         max_retries=config.LLM_MAX_RETRIES,
+        stream_usage=True,  # 流式下请求上游返回 token 用量（否则千问不返回 usage）
     )
 
 

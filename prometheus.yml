@@ -1,0 +1,15 @@
+# Prometheus 抓取配置
+#
+# 关键点：你的 FastAPI 是在「宿主机」上直接用 uvicorn 跑的（不是 docker-compose 里的 app 容器），
+# 而 Prometheus 本身跑在容器里，所以不能用 localhost，必须用 host.docker.internal 来访问宿主机。
+# 如果你的 app 也改成 docker compose 里跑，把 targets 改成 ["app:8000"] 即可。
+
+global:
+  scrape_interval: 15s      # 每 15 秒抓一次指标
+  evaluation_interval: 15s  # 每 15 秒评估一次告警规则
+
+scrape_configs:
+  - job_name: "customer-service"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]

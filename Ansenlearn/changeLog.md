@@ -24,6 +24,7 @@
 | 04 | 2026-11-11 | 主线 | `app/agents/experts.py`、`app/agents/handoff.py`、`app/graph.py` | 售后「超阈值订单」代码兜底的脆弱点（学习笔记/改进提案） | 未完成 | 已读 |  |
 | 05 | 2026-11-11 | 主线 | `app/state.py`、`app/main.py`、`app/tools.py`、`app/agents/experts.py` | 订单操作增加「归属校验」：用户只能操作自己的订单 | 已完成 | 已读 | 已读 |
 | 06 | 2026-11-13 | 主线 | `app/main.py`、`app/agents/experts.py`、`app/agents/router.py`、`static/chat.js` | 聊天回答改「流式输出」复杂版：含工具调用过程展示、逐字流式、日志补全 | 已完成 | 已读 |  |
+| 07 | 2026-11-21 | 主线 | `app/metrics.py`、`app/main.py`、`app/llm.py`、`app/config.py`、`requirements.txt`、`prometheus.yml`(新)、`docker-compose.monitoring.yml`(新)、`grafana/dashboard.json`(新) | 接入 Prometheus + Grafana 监控（替换进程内自绘看板）；修复流式下 token 读取失效（stream_usage）；新增精细成本指标 `cs_llm_cost_yuan_total` | 已完成 | 已读 |  |
 
 ---
 

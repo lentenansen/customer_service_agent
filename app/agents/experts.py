@@ -43,14 +43,16 @@ def _build_agent(tools: list, system_prompt: str):
         model=get_chat_model(),
         tools=tools,
         system_prompt=system_prompt,
-        context_schema=AgentContext     # type: ignore[arg-type]
+        context_schema=AgentContext  # type: ignore[arg-type]
     )
 
 
 # 模块加载时一次性建好，避免每次请求重新组装
+# 订单专家
 ORDER_AGENT = _build_agent(
     [query_order_by_no, query_logistics_by_no], ORDER_SYSTEM
 )
+# 售后专家
 AFTER_SALE_AGENT = _build_agent(
     [
         query_order_by_no,
@@ -60,6 +62,7 @@ AFTER_SALE_AGENT = _build_agent(
     ],
     AFTER_SALE_SYSTEM,
 )
+# 知识问答专家
 KNOWLEDGE_AGENT = _build_agent(
     [search_service_knowledge], KNOWLEDGE_SYSTEM
 )
@@ -92,13 +95,13 @@ async def _run_agent_node(agent, state: AgentState, node_name: str) -> dict:
         "recursion_limit": 15,
     }
     # 逐 token 收集：用 stream_mode=["messages","values"] 拿 token 流 + 最终 state
-    collected: list = []           # 累积所有 chunk 内容
+    collected: list = []  # 累积所有 chunk 内容
     final_state = None
     async for mode, chunk in agent.astream(
-        {"messages": state["messages"]},
-        config=run_config,
-        context=_agent_context(state),
-        stream_mode=["messages", "values"],
+            {"messages": state["messages"]},
+            config=run_config,
+            context=_agent_context(state),
+            stream_mode=["messages", "values"],
     ):
         if mode == "values":
             final_state = chunk
@@ -180,10 +183,10 @@ async def after_sale_agent_node(state: AgentState) -> dict:
     # 流式跑：token 穿透到外层，同时累加得到最终 state
     final_state = None
     async for mode, chunk in AFTER_SALE_AGENT.astream(
-        {"messages": state["messages"]},
-        config={"recursion_limit": 15},
-        context=_agent_context(state),
-        stream_mode=["messages", "values"],
+            {"messages": state["messages"]},
+            config={"recursion_limit": 15},
+            context=_agent_context(state),
+            stream_mode=["messages", "values"],
     ):
         if mode == "values":
             final_state = chunk

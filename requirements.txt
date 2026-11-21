@@ -21,3 +21,6 @@ cryptography>=42
 
 # ---- 用户体系与 Redis 会话/聊天记录缓存 ----
 redis>=8.0
+
+# ---- 新增项目监控
+prometheus-client>=0.21

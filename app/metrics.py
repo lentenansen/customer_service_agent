@@ -1,122 +1,69 @@
-"""运行时指标注册表（进程内，线程安全）。
+"""Prometheus 指标定义（进程内注册，由 /metrics 端点暴露）。
 
-记录：请求量/状态码、延迟分布、LLM 调用与 token、工具调用、转人工、限流命中。
-注意：数据存在进程内存里，只反映当前 worker；多 worker 部署时应改为
-Redis 计数器或接入 Prometheus（见 docs/walkthrough.md 的监控章节）。
+prometheus-client 的 CollectorRegistry 默认是全局单例，多 worker 场景下
+每个进程各维护一份，由 Prometheus 服务器统一抓取后聚合，天然支持水平扩展。
+
+本模块只做两件事：
+1. 定义指标（Counter / Histogram）
+2. 提供 record_* 函数供业务代码写入指标
+展示与分析交给 Prometheus + Grafana，不在进程内做任何统计。
 """
-import threading
-import time
-from collections import Counter, deque
+from prometheus_client import Counter, Histogram
 
-# 千问 plus 估算单价（元 / 1K tokens），仅用于成本估算
-PRICE_INPUT_YUAN_PER_1K = 0.0008
-PRICE_OUTPUT_YUAN_PER_1K = 0.002
+from app import config
 
-_lock = threading.Lock()
-_start_time = time.time()
+# 请求量：按路径 + 状态码分标签
+http_requests = Counter(
+    "cs_http_requests_total",
+    "HTTP 请求总数",
+    ["path", "status"],
+)
 
-_requests: Counter = Counter()          # (path, status) -> 次数
-_recent_requests: deque = deque(maxlen=500)   # (ts, path, status, ms)
-_latencies: deque = deque(maxlen=2000)  # (ts, ms)
+# 请求延迟：Histogram 自带分桶，PromQL 里用 histogram_quantile 算 p50/p95/p99
+request_latency = Histogram(
+    "cs_request_latency_seconds",
+    "HTTP 请求延迟（秒）",
+    ["path"],
+    buckets=[0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10],
+)
 
-_llm_calls = 0
-_llm_input_tokens = 0
-_llm_output_tokens = 0
+# LLM 调用与 token（成本由 token 用量在 Grafana 里换算）
+llm_calls = Counter("cs_llm_calls_total", "LLM 调用次数")
+llm_input_tokens = Counter("cs_llm_input_tokens_total", "LLM 输入 token 数")
+llm_output_tokens = Counter("cs_llm_output_tokens_total", "LLM 输出 token 数")
+# 精细成本：每次调用累加真实成本（元），调用少也能看到精确小数
+llm_cost_yuan = Counter("cs_llm_cost_yuan_total", "LLM 累计成本（元）")
 
-_tool_calls: Counter = Counter()        # 工具名 -> 次数
-_handoffs: Counter = Counter()          # 触发场景 -> 次数
-_rate_limited: Counter = Counter()      # scope -> 次数
-_errors = 0
+# 工具调用 / 转人工 / 限流：都带标签
+tool_calls = Counter("cs_tool_calls_total", "工具调用次数", ["name"])
+handoffs = Counter("cs_handoffs_total", "转人工次数", ["trigger"])
+rate_limited = Counter("cs_rate_limited_total", "限流命中次数", ["scope"])
 
 
 def record_request(path: str, status: int, duration_ms: float) -> None:
-    with _lock:
-        _requests[(path, int(status))] += 1
-        now = time.time()
-        _latencies.append((now, duration_ms))
-        _recent_requests.append((now, path, int(status), duration_ms))
+    http_requests.labels(path=path, status=str(status)).inc()
+    request_latency.labels(path=path).observe(duration_ms / 1000)
 
 
 def record_llm_call(input_tokens: int | None, output_tokens: int | None) -> None:
-    global _llm_calls, _llm_input_tokens, _llm_output_tokens
-    with _lock:
-        _llm_calls += 1
-        _llm_input_tokens += int(input_tokens or 0)
-        _llm_output_tokens += int(output_tokens or 0)
+    llm_calls.inc()
+    llm_input_tokens.inc(input_tokens or 0)
+    llm_output_tokens.inc(output_tokens or 0)
+    # 精细成本：按真实 token 数 × 单价累加（元），保留到小数点后多位
+    cost = (
+        (input_tokens or 0) / 1000 * config.LLM_PRICE_INPUT_PER_1K
+        + (output_tokens or 0) / 1000 * config.LLM_PRICE_OUTPUT_PER_1K
+    )
+    llm_cost_yuan.inc(cost)
 
 
 def record_tool(name: str) -> None:
-    with _lock:
-        _tool_calls[name] += 1
+    tool_calls.labels(name=name).inc()
 
 
 def record_handoff(trigger: str) -> None:
-    with _lock:
-        _handoffs[trigger] += 1
+    handoffs.labels(trigger=trigger).inc()
 
 
 def record_rate_limit(scope: str) -> None:
-    with _lock:
-        _rate_limited[scope] += 1
-
-
-def record_error() -> None:
-    global _errors
-    with _lock:
-        _errors += 1
-
-
-def _percentile(values: list[float], ratio: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, int(round(ratio * (len(ordered) - 1))))
-    return round(ordered[index], 1)
-
-
-def snapshot() -> dict:
-    """生成看板所需的完整快照。"""
-    with _lock:
-        now = time.time()
-        window = [ms for ts, ms in _latencies if now - ts <= 300]
-        recent = [r for r in _recent_requests if now - r[0] <= 60]
-        total_requests = sum(_requests.values())
-        status_counts = Counter()
-        for (_, status), count in _requests.items():
-            status_counts[status] += count
-        window_60s = [ms for ts, ms in _latencies if now - ts <= 60]
-        qps = round(len(recent) / 60, 2)
-        errors_5xx = sum(c for (_, s), c in _requests.items() if s >= 500)
-        client_errors = sum(c for (_, s), c in _requests.items() if 400 <= s < 500)
-        cost = (
-            _llm_input_tokens / 1000 * PRICE_INPUT_YUAN_PER_1K
-            + _llm_output_tokens / 1000 * PRICE_OUTPUT_YUAN_PER_1K
-        )
-        return {
-            "uptime_seconds": round(now - _start_time, 1),
-            "requests": {
-                "total": total_requests,
-                "qps_last_60s": qps,
-                "status_counts": {str(k): v for k, v in sorted(status_counts.items())},
-                "errors_5xx": errors_5xx,
-                "client_errors_4xx": client_errors,
-            },
-            "latency_ms": {
-                "samples": len(window),
-                "p50": _percentile(window_60s, 0.50),
-                "p95": _percentile(window_60s, 0.95),
-                "p99": _percentile(window_60s, 0.99),
-                "max": round(max(window_60s), 1) if window_60s else 0.0,
-            },
-            "llm": {
-                "calls": _llm_calls,
-                "input_tokens": _llm_input_tokens,
-                "output_tokens": _llm_output_tokens,
-                "estimated_cost_yuan": round(cost, 4),
-            },
-            "tools": dict(_tool_calls.most_common()),
-            "handoffs": dict(_handoffs),
-            "rate_limited": dict(_rate_limited),
-            "unhandled_errors": _errors,
-        }
-
+    rate_limited.labels(scope=scope).inc()

@@ -355,5 +355,63 @@ issubclass(AIMessageChunk, AIMessage)  # → True
 
 ---
 
+### 07：接入 Prometheus + Grafana 监控 & 修复流式 token 读取（主线，2026-11-21）
+
+> 性质：监控体系建设 + 缺陷修复（token 读取）。
+
+#### 1. 背景与目标
+
+原 `app/metrics.py` 是「进程内自绘看板」——用 `Counter`/`deque` 手写统计，配合 `/api/metrics` + `static/dashboard.html` 展示，数据存在进程内存，多 worker 下无法正确聚合。目标改为**业界标准的 Prometheus + Grafana** 体系，并顺带解决「LLM 成本几乎显示不出来」的问题。
+
+#### 2. 改动文件与内容
+
+| 文件 | 改动 | 说明 |
+|------|------|------|
+| `requirements.txt` | 加 `prometheus-client>=0.21` | 指标库 |
+| `app/metrics.py` | 整体重写：`Counter`/`Histogram` 替代手写计数器；保留 `record_*` 签名（业务代码零改动）；新增 `llm_cost_yuan` 成本指标 | 8 个指标 + 5 个 record 函数 |
+| `app/main.py` | 加 `/metrics` 端点（`generate_latest()`）；恢复 `_metrics_middleware`（请求量/延迟唯一采集点）；注释下线 `/dashboard`、`/api/metrics` 及 `snapshot()`；流式循环里逐条累积 chunk 的 `usage_metadata` | 中间件不能删，是 `http_requests`/`request_latency` 唯一来源 |
+| `app/llm.py` | `ChatOpenAI` 加 `stream_usage=True` | **核心修复**：千问流式下默认不返回 usage，需显式开启 |
+| `app/config.py` | 加 `LLM_PRICE_INPUT_PER_1K` / `LLM_PRICE_OUTPUT_PER_1K` | 成本单价可配置（默认 qwen-plus 公开价 0.0008 / 0.002 元/1K token） |
+| `prometheus.yml`（新） | 抓取配置：每 15s 抓 `host.docker.internal:8000/metrics` | 宿主机跑 uvicorn，Prometheus 在容器，须用 `host.docker.internal` 而非 `localhost` |
+| `docker-compose.monitoring.yml`（新） | 拉起 prometheus + grafana 两容器 | 独立于主 compose，避免误动 mysql/milvus/redis |
+| `grafana/dashboard.json`（新） | 全套面板（QPS、延迟分位、token、成本、工具/转人工/限流分布） | 成本面板读 `cs_llm_cost_yuan_total` |
+
+#### 3. 关键机制沉淀
+
+**3.1 监控三组件分工**
+
+- 代码（`metrics.py`）只负责「记数」（`record_*`）；Prometheus 负责「抄数 + 存数」；Grafana 负责「查数 + 画图」。三者通过 `/metrics` 端点串起来。
+- 指标类型：`Counter`（只增不减，命名以 `_total` 结尾）、`Histogram`（分桶统计，`buckets` 即桶边界，库自动加 `+Inf` 兜底桶，桶边界用 `le` 标签标记）。
+- `labels(...)` 先按标签定位到具体序列，再 `.inc()` / `.observe()`；标签数与定义时声明一致。
+
+**3.2 token 读取失效的根因与修复（本次真正的 bug）**
+
+- **根因**：阿里云千问 `qwen-plus` 的 OpenAI 兼容接口，**流式响应默认不返回 token 用量**。诊断日志显示 `response_metadata={'token_usage': None}`，即上游根本没给。
+- **修复**：`ChatOpenAI(stream_usage=True)`，让上游在最后一个 chunk 里带上 `usage_metadata`。
+- **配套**：流式下 usage 挂在子 Agent 流出的 `AIMessageChunk` 上（最后一条 chunk 带完整 usage），父图收尾的完整 `AIMessage` 不回填 usage，所以要在 `astream` 循环里逐条累积 `usage_metadata`，而不是事后在 `final_message` 上读。
+- **验证**：日志从 `输入tokens: None` 变为 `输入tokens: 2768 | 输出tokens: 380`。
+
+**3.3 精细成本预估**
+
+- 新增指标 `cs_llm_cost_yuan_total`，在 `record_llm_call` 内按 `token/1000 × 单价` 累加，精确到小数，解决「测试调用少、成本显示 0」的问题。
+- 单价下沉到 `config.py`，换模型/调价只改 `.env`。
+
+#### 4. 踩过的坑
+
+1. **`host.docker.internal` 而非 `localhost`**：FastAPI 在宿主机、Prometheus 在容器，容器内 `localhost` 指容器自己，必须用 `host.docker.internal` 访问宿主机。
+2. **`_metrics_middleware` 一度被整体注释**：会导致 `http_requests`/`request_latency` 恒为 0（这两个指标唯一采集点就是中间件），已恢复。
+3. **`record_error` 依赖已删除的 `_lock`**：注释 `_lock` 后 `record_error` 会抛 `NameError`；且错误率已改由 PromQL 从 `status=~"5.."` 聚合，故废弃。
+4. **`/api/metrics` 仍调用已注释的 `snapshot()`**：会导致 dashboard 报 `AttributeError`，已与 `/dashboard` 一并下线（方案 2：彻底切 Prometheus）。
+
+#### 5. 验证结果
+
+- 语法检查通过；`app.metrics` 可正常 import（无循环依赖）。
+- `/metrics` 端点返回标准 Prometheus 文本；`stream_usage=True` 后 token 正常读取。
+- Prometheus targets UP、Grafana 面板出图（用户已实测成功）。
+
+---
+
+
+
 
 

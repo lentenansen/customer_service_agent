@@ -30,17 +30,24 @@ def build_graph():
     graph.add_node("clarify_node", clarify_node)
     graph.add_node("handoff_node", handoff_node)
 
-    # 2) 起始边：图一启动先进路由
-    graph.add_edge(START, "route")
 
-    # 3) 条件边：路由输出哪个 intent，就走哪个分支。
-    #    clarify 是特殊分支：连续失败次数 >= 2 时改道转人工
+
+    def _after_sale_exit(state):
+        return "handoff" if state.get("handoff_requested") else "done"
+
+
     def _router_exit(state):
         intent = state["intent"]
         if intent == "clarify" and state.get("attempts", 0) >= 2:
             return "handoff"
         return intent
 
+
+    # 2) 起始边：图一启动先进路由
+    graph.add_edge(START, "route")
+
+    # 3) 条件边：路由输出哪个 intent，就走哪个分支。
+    #    clarify 是特殊分支：连续失败次数 >= 2 时改道转人工
     graph.add_conditional_edges(
         "route",
         _router_exit,
@@ -55,9 +62,6 @@ def build_graph():
     )
 
     # 4) 售后专家可能因超阈值触发转人工：改道 handoff_node 收尾
-    def _after_sale_exit(state):
-        return "handoff" if state.get("handoff_requested") else "done"
-
     graph.add_conditional_edges(
         "after_sale_agent",
         _after_sale_exit,

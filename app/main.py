@@ -14,14 +14,16 @@ import sys
 import time
 import json
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse,StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, Field
-
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from app import config, metrics, store
 from app.graph import agent_graph
 from app.test_shop import router as test_shop_router
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from fastapi.responses import Response
 from app.memory import (
     add_message,
     get_attempts,
@@ -29,7 +31,6 @@ from app.memory import (
     increment_attempts,
     reset_attempts,
 )
-
 
 # 工具名 → 中文提示：流式时展示"正在执行某工具"
 TOOL_HINT = {
@@ -40,9 +41,11 @@ TOOL_HINT = {
     "request_human_handoff": "正在为您转接人工客服",
 }
 
+
 def _sse(data: dict) -> str:
     """把一条事件打包成 SSE 格式（data: json + 空行）。"""
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
 
 # Windows 控制台默认编码可能是 GBK，先切成 UTF-8，保证日志中文可读
 for _stream in (sys.stdout, sys.stderr):
@@ -65,19 +68,20 @@ app.include_router(test_shop_router)
 
 @app.middleware("http")
 async def _metrics_middleware(request: Request, call_next):
-    """统计每个 HTTP 请求的状态码与耗时，供监控看板使用。"""
+    """统计每个 HTTP 请求的状态码与耗时，写入 Prometheus 指标。
+
+    这是 http_requests（请求量）和 request_latency（延迟）两个指标的唯一采集点，
+    不能删。错误率不再单独计数，改由 PromQL 从 status=~"5.." 聚合。
+    """
     started = time.perf_counter()
     try:
         response = await call_next(request)
     except Exception:
         metrics.record_request(request.url.path, 500, (time.perf_counter() - started) * 1000)
-        metrics.record_error()
         raise
     metrics.record_request(
         request.url.path, response.status_code, (time.perf_counter() - started) * 1000
     )
-    if response.status_code >= 500:
-        metrics.record_error()
     return response
 
 
@@ -138,10 +142,10 @@ async def health():
     return {"status": "ok", "redis": store.ping()}
 
 
-@app.get("/dashboard")
-async def dashboard_page():
-    """监控看板页面。"""
-    return FileResponse(config.BASE_DIR / "static" / "dashboard.html")
+# @app.get("/dashboard")
+# async def dashboard_page():
+#     """监控看板页面。"""
+#     return FileResponse(config.BASE_DIR / "static" / "dashboard.html")
 
 
 def _mysql_ok() -> bool:
@@ -158,27 +162,33 @@ def _mysql_ok() -> bool:
         return False
 
 
-@app.get("/api/metrics")
-async def api_metrics():
-    """监控看板数据接口：运行指标 + 配置 + 依赖健康。"""
-    return {
-        "metrics": metrics.snapshot(),
-        "deps": {
-            "redis": store.ping(),
-            "mysql": _mysql_ok(),
-            "milvus_collection": config.MILVUS_COLLECTION,
-        },
-        "config": {
-            "model": config.QWEN_CHAT_MODEL,
-            "refund_threshold": config.REFUND_THRESHOLD,
-            "rate_limit_chat_per_min": config.RATE_LIMIT_CHAT_PER_MIN,
-            "rate_limit_auth_per_min": config.RATE_LIMIT_AUTH_PER_MIN,
-            "login_max_failures": config.LOGIN_MAX_FAILURES,
-        },
-        "tickets": {
-            "total": len(store.list_handoff_tickets(500)),
-        },
-    }
+@app.get("/metrics")
+async def metrics_endpoint():
+    """Prometheus 抓取端点，返回标准文本格式。"""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+# @app.get("/api/metrics")
+# async def api_metrics():
+#     """监控看板数据接口：运行指标 + 配置 + 依赖健康。"""
+#     return {
+#         "metrics": metrics.snapshot(),
+#         "deps": {
+#             "redis": store.ping(),
+#             "mysql": _mysql_ok(),
+#             "milvus_collection": config.MILVUS_COLLECTION,
+#         },
+#         "config": {
+#             "model": config.QWEN_CHAT_MODEL,
+#             "refund_threshold": config.REFUND_THRESHOLD,
+#             "rate_limit_chat_per_min": config.RATE_LIMIT_CHAT_PER_MIN,
+#             "rate_limit_auth_per_min": config.RATE_LIMIT_AUTH_PER_MIN,
+#             "login_max_failures": config.LOGIN_MAX_FAILURES,
+#         },
+#         "tickets": {
+#             "total": len(store.list_handoff_tickets(500)),
+#         },
+#     }
 
 
 @app.get("/api/handoffs")
@@ -318,20 +328,21 @@ async def chat(req: ChatRequest, request: Request):
     initial_messages = _to_chat_messages(history)
     initial_messages.append(HumanMessage(content=user_message))
 
-    logger.info("=== 收到消息 session=%s%s ===", session_id,f"   user_id: {user_id}" if user_id else "")
+    logger.info("=== 收到消息 session=%s%s ===", session_id, f"   user_id: {user_id}" if user_id else "")
     logger.info("用户发送: %s | 当前连续失败次数: %s", user_message, attempts)
-
 
     # 流式输出
     async def event_stream():
         """ SSE 生成器 逐 token 流出回答，最后补一条 元数据"""
 
         start = time.perf_counter()
-        reply_parts = []        # 收集最终回答的文字，用于写回历史
-        final_state = None      # 图跑完后的最终状态，取 intent/trace/工单
-        hinted = set()          # 已经提示过的工具，避免重复提示
-        token_chunks = 0        # 流出的文字片段数（统计用）
-        tool_hint_count = 0     # 发出的工具提示数（统计用）
+        reply_parts = []  # 收集最终回答的文字，用于写回历史
+        final_state = None  # 图跑完后的最终状态，取 intent/trace/工单
+        hinted = set()  # 已经提示过的工具，避免重复提示
+        token_chunks = 0  # 流出的文字片段数（统计用）
+        tool_hint_count = 0  # 发出的工具提示数（统计用）
+        usage_input = 0  # 从 chunk 累积的输入 token（流式下 usage 在 chunk 上）
+        usage_output = 0  # 从 chunk 累积的输出 token
 
         logger.info(">>> 开始流式输出 session=%s | 历史%d条 | 连续失败=%s",
                     session_id, len(initial_messages), attempts)
@@ -341,15 +352,15 @@ async def chat(req: ChatRequest, request: Request):
             # 也穿透到外层，这样"正在查询订单"提示和逐字回答才能拿到。
             # 此时事件是 (namespace, mode, data) 三元组，data = (message, metadata)
             async for namespace, mode, data in agent_graph.astream(
-                {
-                    "messages": initial_messages,
-                    "trace": [],
-                    "session_id": session_id,
-                    "attempts": attempts,
-                    "user_id": user_id,
-                },
-                stream_mode=["messages", "values"],
-                subgraphs=True,
+                    {
+                        "messages": initial_messages,
+                        "trace": [],
+                        "session_id": session_id,
+                        "attempts": attempts,
+                        "user_id": user_id,
+                    },
+                    stream_mode=["messages", "values"],
+                    subgraphs=True,
             ):
                 if mode == "values":
                     # 记录最新 state 快照，循环结束后就是最终状态。
@@ -361,6 +372,18 @@ async def chat(req: ChatRequest, request: Request):
                 # mode == "messages"：data = (message, metadata)
                 message, metadata = data
                 node = metadata.get("langgraph_node", "") if isinstance(metadata, dict) else ""
+
+                # 流式下 token 用量挂在 chunk 的 usage_metadata 上（最后一条 chunk 带完整 usage），
+                # 父图收尾的完整 AIMessage 不会回填 usage，所以在这里逐条累积。
+                # 注意：需配合 llm.py 里的 stream_usage=True，千问才会在流式下返回 usage。
+                um = getattr(message, "usage_metadata", None)
+                if um:
+                    if isinstance(um, dict):
+                        usage_input = um.get("input_tokens") or usage_input
+                        usage_output = um.get("output_tokens") or usage_output
+                    else:
+                        usage_input = getattr(um, "input_tokens", None) or usage_input
+                        usage_output = getattr(um, "output_tokens", None) or usage_output
 
                 # ① 过滤路由节点的结构化 JSON（它不是给用户看的）
                 if node == "route":
@@ -379,7 +402,6 @@ async def chat(req: ChatRequest, request: Request):
                             yield _sse({"type": "tool", "content": hint})
 
                 # 工具返回（ToolMessage）：不流出给用户，记一条 debug 日志便于追踪
-                from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
                 if isinstance(message, ToolMessage):
                     logger.debug(">>> 工具返回: %s | %s",
                                  getattr(message, "name", ""),
@@ -407,7 +429,7 @@ async def chat(req: ChatRequest, request: Request):
         elapsed = time.perf_counter() - start
 
         if final_state is None:
-            yield _sse({"type":"error","content":"服务暂不可用"})
+            yield _sse({"type": "error", "content": "服务暂不可用"})
             return
 
         final_message = final_state["messages"][-1]
@@ -420,6 +442,11 @@ async def chat(req: ChatRequest, request: Request):
             yield _sse({"type": "token", "content": reply})
 
         prompt_tokens, completion_tokens = _read_token_usage(final_message)
+        # 流式下优先用 chunk 上累积到的 usage；读不到再退回 final_message 的读取结果
+        if not prompt_tokens:
+            prompt_tokens = usage_input
+        if not completion_tokens:
+            completion_tokens = usage_output
         metrics.record_llm_call(prompt_tokens, completion_tokens)
 
         logger.info(">>> 图节点轨迹: %s", " -> ".join(final_state.get("trace", [])))
