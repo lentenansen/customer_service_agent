@@ -9,6 +9,9 @@
 因此刷新页面、重启服务、多 worker 都不会丢历史。
 未登录仍可用（历史存进程内存），便于评测脚本直接调用。
 """
+import asyncio
+
+from rich import print as rprint
 import logging
 import sys
 import time
@@ -297,6 +300,8 @@ def _read_token_usage(message: AIMessage) -> tuple:
     token_usage = getattr(message, "response_metadata", {}).get("token_usage", {})
     return token_usage.get("prompt_tokens"), token_usage.get("completion_tokens")
 
+class _ClientDisconnected(Exception):
+    """客户端中途断开的内部标记（非业务异常，仅用于跳转到止损分支）。"""
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest, request: Request):
@@ -348,84 +353,103 @@ async def chat(req: ChatRequest, request: Request):
                     session_id, len(initial_messages), attempts)
 
         try:
-            # subgraphs=True：让子 Agent 内部（model/tools 节点）的 token
-            # 也穿透到外层，这样"正在查询订单"提示和逐字回答才能拿到。
-            # 此时事件是 (namespace, mode, data) 三元组，data = (message, metadata)
-            async for namespace, mode, data in agent_graph.astream(
-                    {
-                        "messages": initial_messages,
-                        "trace": [],
-                        "session_id": session_id,
-                        "attempts": attempts,
-                        "user_id": user_id,
-                    },
-                    stream_mode=["messages", "values"],
-                    subgraphs=True,
-            ):
-                if mode == "values":
-                    # 记录最新 state 快照，循环结束后就是最终状态。
-                    # 注意：subgraphs 下 values 也可能带 namespace，这里只看顶层
-                    if namespace == ():
-                        final_state = data
-                    continue
 
-                # mode == "messages"：data = (message, metadata)
-                message, metadata = data
-                node = metadata.get("langgraph_node", "") if isinstance(metadata, dict) else ""
-
-                # 流式下 token 用量挂在 chunk 的 usage_metadata 上（最后一条 chunk 带完整 usage），
-                # 父图收尾的完整 AIMessage 不会回填 usage，所以在这里逐条累积。
-                # 注意：需配合 llm.py 里的 stream_usage=True，千问才会在流式下返回 usage。
-                um = getattr(message, "usage_metadata", None)
-                if um:
-                    if isinstance(um, dict):
-                        usage_input = um.get("input_tokens") or usage_input
-                        usage_output = um.get("output_tokens") or usage_output
-                    else:
-                        usage_input = getattr(um, "input_tokens", None) or usage_input
-                        usage_output = getattr(um, "output_tokens", None) or usage_output
-
-                # ① 过滤路由节点的结构化 JSON（它不是给用户看的）
-                if node == "route":
-                    continue
-
-                # ② 工具调用开始信号 → 发"正在查询…"提示
-                tool_calls = getattr(message, "tool_calls", None)
-                if tool_calls:
-                    for tc in tool_calls:
-                        name = tc.get("name", "") if isinstance(tc, dict) else ""
-                        if name and name not in hinted:
-                            hinted.add(name)
-                            hint = TOOL_HINT.get(name, f"正在执行 {name}")
-                            tool_hint_count += 1
-                            logger.info(">>> 工具调用: %s → 提示「%s」", name, hint)
-                            yield _sse({"type": "tool", "content": hint})
-
-                # 工具返回（ToolMessage）：不流出给用户，记一条 debug 日志便于追踪
-                if isinstance(message, ToolMessage):
-                    logger.debug(">>> 工具返回: %s | %s",
-                                 getattr(message, "name", ""),
-                                 str(getattr(message, "content", ""))[:80])
-
-                # ③ 逐 token 流出文字。
-                #    只流 AIMessageChunk（逐字片段）；跳过 ToolMessage（工具返回）
-                #    和完整 AIMessage（父图节点收尾消息，避免和 token 重复）。
-                #    注意：必须用 type() 精确判断，因为 AIMessageChunk 是
-                #    AIMessage 的子类，isinstance 会把 chunk 也误判进去。
-                content = getattr(message, "content", "")
-                if isinstance(content, str) and content:
-                    if type(message) is AIMessage or isinstance(message, ToolMessage):
+            # 外层：整段流式总超时。超时则取消 astream，返回已生成的部分，
+            # 防止多轮工具调用 + 子 Agent 串联把请求无限拖长、持续烧 token。
+            async with asyncio.timeout(config.STREAM_TIMEOUT_SECONDS):
+                # subgraphs=True：让子 Agent 内部（model/tools 节点）的 token
+                # 也穿透到外层，这样"正在查询订单"提示和逐字回答才能拿到。
+                # 此时事件是 (namespace, mode, data) 三元组，data = (message, metadata)
+                async for namespace, mode, data in agent_graph.astream(
+                        {
+                            "messages": initial_messages,
+                            "trace": [],
+                            "session_id": session_id,
+                            "attempts": attempts,
+                            "user_id": user_id,
+                        },
+                        stream_mode=["messages", "values"],
+                        subgraphs=True,
+                ):
+                    # 客户端断开探测：每个事件产出前探测一次
+                    if config.STREAM_DISCONNECT_CHECK and await request.is_disconnected():
+                        logger.warning(">>> 客户端已断开，中止流式 session=%s", session_id)
+                        raise _ClientDisconnected
+                    if mode == "values":
+                        # 记录最新 state 快照，循环结束后就是最终状态。
+                        # 注意：subgraphs 下 values 也可能带 namespace，这里只看顶层
+                        if namespace == ():
+                            final_state = data
                         continue
-                    reply_parts.append(content)
-                    token_chunks += 1
-                    yield _sse({"type": "token", "content": content})
 
+                    # mode == "messages"：data = (message, metadata)
+                    message, metadata = data
+                    node = metadata.get("langgraph_node", "") if isinstance(metadata, dict) else ""
+
+                    # 流式下 token 用量挂在 chunk 的 usage_metadata 上（最后一条 chunk 带完整 usage），
+                    # 父图收尾的完整 AIMessage 不会回填 usage，所以在这里逐条累积。
+                    # 注意：需配合 llm.py 里的 stream_usage=True，千问才会在流式下返回 usage。
+                    um = getattr(message, "usage_metadata", None)
+                    if um:
+                        if isinstance(um, dict):
+                            usage_input = um.get("input_tokens") or usage_input
+                            usage_output = um.get("output_tokens") or usage_output
+                        else:
+                            usage_input = getattr(um, "input_tokens", None) or usage_input
+                            usage_output = getattr(um, "output_tokens", None) or usage_output
+
+                    # ① 过滤路由节点的结构化 JSON（它不是给用户看的）
+                    if node == "route":
+                        continue
+
+                    # ② 工具调用开始信号 → 发"正在查询…"提示
+                    tool_calls = getattr(message, "tool_calls", None)
+                    if tool_calls:
+                        for tc in tool_calls:
+                            name = tc.get("name", "") if isinstance(tc, dict) else ""
+                            if name and name not in hinted:
+                                hinted.add(name)
+                                hint = TOOL_HINT.get(name, f"正在执行 {name}")
+                                tool_hint_count += 1
+                                logger.info(">>> 工具调用: %s → 提示「%s」", name, hint)
+                                yield _sse({"type": "tool", "content": hint})
+
+                    # 工具返回（ToolMessage）：不流出给用户，记一条 debug 日志便于追踪
+                    if isinstance(message, ToolMessage):
+                        logger.debug(">>> 工具返回: %s | %s",
+                                     getattr(message, "name", ""),
+                                     str(getattr(message, "content", ""))[:80])
+
+                    # ③ 逐 token 流出文字。
+                    #    只流 AIMessageChunk（逐字片段）；跳过 ToolMessage（工具返回）
+                    #    和完整 AIMessage（父图节点收尾消息，避免和 token 重复）。
+                    #    注意：必须用 type() 精确判断，因为 AIMessageChunk 是
+                    #    AIMessage 的子类，isinstance 会把 chunk 也误判进去。
+                    content = getattr(message, "content", "")
+                    if isinstance(content, str) and content:
+                        if type(message) is AIMessage or isinstance(message, ToolMessage):
+                            continue
+                        reply_parts.append(content)
+                        token_chunks += 1
+                        yield _sse({"type": "token", "content": content})
+        except _ClientDisconnected:
+            # 客户端已走，无需再 yield 任何东西（没人接收）。
+            # 已产生的 token 成本由 finally 统一记录，不会漏。
+            logger.info(">>> 因客户端断开提前结束 session=%s", session_id)
+            return
+        except TimeoutError:
+            # 整段超时：保留已生成的部分，正常收尾，前端仍能显示到一半的内容。
+            logger.warning(">>> 流式超时（>%ss），返回已生成部分 session=%s",
+                           config.STREAM_TIMEOUT_SECONDS, session_id)
+            # 注意：这里不 return，继续往下走到「补发 done 事件」的逻辑
         except Exception as exc:
             logger.exception("LangGraph 流运行失败")
             yield _sse({"type": "error", "content": f"服务暂不可用：{exc}"})
             return
+        finally:
+            # 记录token成本
+            metrics.record_llm_call(usage_input, usage_output)
 
-        # 图跑完 拿到最终状态
         elapsed = time.perf_counter() - start
 
         if final_state is None:
@@ -441,19 +465,11 @@ async def chat(req: ChatRequest, request: Request):
             logger.info(">>> 非流式节点兜底补发：一次性吐出完整话术")
             yield _sse({"type": "token", "content": reply})
 
-        prompt_tokens, completion_tokens = _read_token_usage(final_message)
-        # 流式下优先用 chunk 上累积到的 usage；读不到再退回 final_message 的读取结果
-        if not prompt_tokens:
-            prompt_tokens = usage_input
-        if not completion_tokens:
-            completion_tokens = usage_output
-        metrics.record_llm_call(prompt_tokens, completion_tokens)
-
         logger.info(">>> 图节点轨迹: %s", " -> ".join(final_state.get("trace", [])))
         logger.info(">>> 流式统计: 文字片段%s个 | 工具提示%s个 | 回复字数%s",
                     token_chunks, tool_hint_count, len(reply))
         logger.info("总耗时: %.2fs | 输入tokens: %s | 输出tokens: %s",
-                    elapsed, prompt_tokens, completion_tokens)
+                    elapsed, usage_input, usage_output)
         logger.info("助手: %s", reply)
 
         # 3) 写回会话历史（登录用户进 Redis，匿名进内存）

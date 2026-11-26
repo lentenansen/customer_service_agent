@@ -61,6 +61,13 @@ RATE_LIMIT_AUTH_PER_MIN = int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", "10"))
 LOGIN_MAX_FAILURES = int(os.getenv("LOGIN_MAX_FAILURES", "5"))
 LOGIN_LOCK_SECONDS = int(os.getenv("LOGIN_LOCK_SECONDS", "300"))
 
+# ---- 流式输出保护 ----
+# 整段流式回答的最长允许时长（秒）。超过则终止后续 LLM 调用，返回已生成的部分，
+# 防止多轮工具调用 + 子 Agent 串联把请求无限拖长、持续烧 token。
+STREAM_TIMEOUT_SECONDS = float(os.getenv("STREAM_TIMEOUT_SECONDS", "10"))
+# 是否在每个 token 产出前探测客户端是否还连着（关页面/断网立即止损）
+STREAM_DISCONNECT_CHECK = os.getenv("STREAM_DISCONNECT_CHECK", "true").lower() in ("1", "true", "yes")
+
 # ---- MySQL（订单 / 售后数据）----
 MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
